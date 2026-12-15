@@ -274,16 +274,38 @@ void main() {
       final downloader = downloaderReturning(body: payload);
       expect(await downloader.pendingApk(), isNull);
 
-      await File('${tempDir.path}/older.apk').writeAsBytes([1]);
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      // Explicit modification times instead of a real-time sleep: on CI
+      // filesystems whose timestamps are coarser than the sleep, both files
+      // would otherwise share an mtime and the winner would be arbitrary.
+      final older = File('${tempDir.path}/older.apk');
+      await older.writeAsBytes([1]);
+      await older.setLastModified(DateTime.utc(2026, 1, 1, 12));
       final newer = File('${tempDir.path}/newer.apk');
       await newer.writeAsBytes([2, 3]);
+      await newer.setLastModified(DateTime.utc(2026, 1, 1, 12, 0, 1));
 
       final pending = await downloader.pendingApk();
       // Compared by name because `Directory.list()` yields platform-native
       // separators while the literal above may use '/'.
       expect(pending?.uri.pathSegments.last, 'newer.apk');
     });
+
+    test(
+      'pendingApk is deterministic when modification times are equal',
+      () async {
+        final downloader = downloaderReturning(body: payload);
+        final sameTime = DateTime.utc(2026, 1, 1, 12);
+        final older = File('${tempDir.path}/wechatqr-1.0.4-arm64-v8a.apk');
+        await older.writeAsBytes([1]);
+        await older.setLastModified(sameTime);
+        final newer = File('${tempDir.path}/wechatqr-1.0.5-arm64-v8a.apk');
+        await newer.writeAsBytes([2, 3]);
+        await newer.setLastModified(sameTime);
+
+        final pending = await downloader.pendingApk();
+        expect(pending?.uri.pathSegments.last, 'wechatqr-1.0.5-arm64-v8a.apk');
+      },
+    );
   });
 
   group('mirrors', () {

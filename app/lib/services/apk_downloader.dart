@@ -129,7 +129,15 @@ class ApkDownloader {
         continue;
       }
       final modified = await entity.lastModified();
-      if (newestTime == null || modified.isAfter(newestTime)) {
+      final isNewer = newestTime == null || modified.isAfter(newestTime);
+      // Equal modification times are possible on filesystems with coarse
+      // timestamps; fall back to the path so the choice does not depend on
+      // the order `Directory.list()` happens to yield.
+      final winsTie =
+          newest != null &&
+          modified.isAtSameMomentAs(newestTime!) &&
+          entity.path.compareTo(newest.path) > 0;
+      if (isNewer || winsTie) {
         newest = entity;
         newestTime = modified;
       }
