@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Android launcher icon assets from the source artwork `logo.png`.
+"""Generate the Android and iOS launcher icon assets from the source artwork `logo.png`.
 
 Outputs (under app/android/app/src/main/res):
   - drawable-<density>/ic_launcher_foreground.png  (adaptive foreground, 108dp canvas,
@@ -12,11 +12,16 @@ Outputs (under app/android/app/src/main/res):
 The adaptive background is a vector gradient in drawable/ic_launcher_background.xml
 and the adaptive descriptor lives in mipmap-anydpi-v26/ic_launcher.xml.
 
+Outputs (under app/ios/Runner/Assets.xcassets/AppIcon.appiconset):
+  - one opaque RGB PNG per Contents.json entry, composed from the same 72dp visible
+    area as the Android adaptive icon so both platforms look alike.
+
 Usage: python scripts/generate_android_icons.py [source.png]
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -24,6 +29,9 @@ from PIL import Image, ImageDraw, ImageFilter
 
 ROOT = Path(__file__).resolve().parent.parent
 RES = ROOT / "app" / "android" / "app" / "src" / "main" / "res"
+IOS_APPICON = (
+    ROOT / "app" / "ios" / "Runner" / "Assets.xcassets" / "AppIcon.appiconset"
+)
 DENSITIES = {
     "mdpi": 1.0,
     "hdpi": 1.5,
@@ -79,14 +87,12 @@ def cut_out_exterior(img: Image.Image) -> Image.Image:
     return out
 
 
-def build_full_bleed_art(img: Image.Image) -> Image.Image:
-    """Fill the area outside the rounded square by continuing its edge colours.
+def build_filled_art(img: Image.Image) -> Image.Image:
+    """Return the artwork square with everything outside it edge-extended.
 
-    The adaptive foreground must be opaque out to the 108dp canvas edge: a
-    transparent margin (or the artwork's own rounded corners) exposes the pale
-    background layer as a white ring inside launchers such as ColorOS 15.
-    The artwork is scaled so that the original square still spans the 66dp safe
-    zone, and the surplus border is edge-extended.
+    The logo's rounded corners and the soft shadow around them are replaced by
+    continuing the adjacent interior colours, so the square is opaque out to its
+    edges and no pale rim or rounded corner remains.
     """
     rgb = img.convert("RGB")
     exterior = _exterior_mask(rgb)
@@ -94,42 +100,95 @@ def build_full_bleed_art(img: Image.Image) -> Image.Image:
     src = rgb.load()
     epx = exterior.load()
 
-    # 1) Replace the rounded-corner exterior with the nearest in-row interior colour,
-    #    so no white rim survives resampling.
-    filled = Image.new("RGB", (w, h))
+    # Fill outside the rounded square with its edge colours and flatten the
+    # logo's own antialiased rim, so resampling leaves no faint outline.
+    band = 12
+    reach = 80
+    filled = rgb.copy()
     fpx = filled.load()
+
+    def is_pale(c: tuple[int, int, int]) -> bool:
+        return min(c) >= 215 and (max(c) - min(c)) <= 30
+
+    def is_strong(c: tuple[int, int, int]) -> bool:
+        r, g, b = c
+        return (b >= 200 and r <= 100 and b - r > 120) or max(c) < 120
+
+    has_interior = [False] * h
     for y in range(h):
         row = [x for x in range(w) if not epx[x, y]]
         if not row:
             continue
+        has_interior[y] = True
         first, last = row[0], row[-1]
-        left = src[first, y]
-        right = src[last, y]
-        for x in range(w):
-            if x < first:
+        if last - first > 2 * band:
+            left = src[first + band, y]
+            right = src[last - band, y]
+            right_from = last - band
+            # Near the bottom-right corner the logo casts a pale shadow outside
+            # the wave; continue the wave colour instead of the shadow.
+            if is_pale(right):
+                for x in range(last - band, max(first + band, last - band - reach), -1):
+                    if is_strong(src[x, y]):
+                        right = src[x, y]
+                        right_from = x + 1
+                        break
+            for x in range(first + band + 1):
                 fpx[x, y] = left
-            elif x > last:
+            for x in range(right_from, w):
                 fpx[x, y] = right
-            else:
-                fpx[x, y] = src[x, y]
+        else:
+            left = src[first, y]
+            right = src[last, y]
+            for x in range(first + 1):
+                fpx[x, y] = left
+            for x in range(last, w):
+                fpx[x, y] = right
+    # The top/bottom rows of the artwork carry the same antialiased rim; flatten
+    # the vertical bands where the column has enough interior to sample from.
+    for x in range(w):
+        col = [y for y in range(h) if not epx[x, y]]
+        if not col or col[-1] - col[0] <= 2 * band:
+            continue
+        top = fpx[x, col[0] + band]
+        bottom = fpx[x, col[-1] - band]
+        bottom_from = col[-1] - band
+        if is_pale(bottom):
+            for y in range(col[-1] - band, max(col[0] + band, col[-1] - band - reach), -1):
+                if is_strong(fpx[x, y]):
+                    bottom = fpx[x, y]
+                    bottom_from = y + 1
+                    break
+        for y in range(col[0] + band + 1):
+            fpx[x, y] = top
+        for y in range(bottom_from, h):
+            fpx[x, y] = bottom
     # Rows entirely outside the artwork (the top/bottom few pixels) copy their neighbour.
     last_row = None
     for y in range(h):
-        if any(not epx[x, y] for x in range(w)):
+        if has_interior[y]:
             last_row = y
         elif last_row is not None:
             for x in range(w):
                 fpx[x, y] = fpx[x, last_row]
     last_row = None
     for y in range(h - 1, -1, -1):
-        if any(not epx[x, y] for x in range(w)):
+        if has_interior[y]:
             last_row = y
         elif last_row is not None:
             for x in range(w):
                 fpx[x, y] = fpx[x, last_row]
+    return filled
 
-    # 2) Expand the square to the full 108dp canvas by replicating its edge columns
-    #    and rows; the central 1024px still maps onto the 66dp safe zone.
+
+def expand_to_canvas(filled: Image.Image) -> Image.Image:
+    """Expand the filled square to the 108dp adaptive canvas by replicating its edge.
+
+    The artwork square still spans the 66dp safe zone; the surplus border keeps
+    the foreground opaque so the background layer never shows as a ring.
+    """
+    w, h = filled.size
+    fpx = filled.load()
     full = round(w * CANVAS_DP / SAFE_DP)
     pad = (full - w) // 2
     out = Image.new("RGB", (full, full))
@@ -170,7 +229,9 @@ def main() -> None:
 
     # Adaptive foreground: the artwork's square fills the 66dp safe zone and the
     # surplus is edge-extended, so the layer is opaque across the whole 108dp canvas.
-    full_bleed = build_full_bleed_art(Image.open(src))
+    source = Image.open(src)
+    filled = build_filled_art(source)
+    full_bleed = expand_to_canvas(filled)
     for name, scale in DENSITIES.items():
         canvas_px = round(CANVAS_DP * scale)
         layer = full_bleed.resize((canvas_px, canvas_px), Image.LANCZOS).convert("RGBA")
@@ -189,6 +250,34 @@ def main() -> None:
         legacy_round = art_round.resize((legacy_px, legacy_px), Image.LANCZOS)
         out = RES / f"mipmap-{name}" / "ic_launcher_round.png"
         legacy_round.save(out, optimize=True)
+        print("wrote", out.relative_to(ROOT))
+
+    write_ios_icons(filled)
+
+
+def write_ios_icons(filled: Image.Image) -> None:
+    """Fill the iOS AppIcon set from the edge-extended artwork square.
+
+    iOS applies its own rounded-corner mask to the square icon, so the PNGs are
+    opaque RGB with no rounded corners and the artwork's own rounded corners are
+    covered by the system mask. The artwork square therefore fills the icon.
+    """
+    face = filled.convert("RGB")
+
+    contents = json.loads(
+        (IOS_APPICON / "Contents.json").read_text(encoding="utf-8")
+    )
+    written: set[str] = set()
+    for entry in contents["images"]:
+        filename = entry.get("filename")
+        if not filename or filename in written:
+            continue
+        written.add(filename)
+        points = float(entry["size"].split("x")[0])
+        scale = float(entry["scale"].rstrip("x"))
+        px = round(points * scale)
+        out = IOS_APPICON / filename
+        face.resize((px, px), Image.LANCZOS).save(out, optimize=True)
         print("wrote", out.relative_to(ROOT))
 
 
