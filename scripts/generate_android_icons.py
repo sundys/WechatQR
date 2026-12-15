@@ -3,8 +3,9 @@
 
 Outputs (under app/android/app/src/main/res):
   - drawable-<density>/ic_launcher_foreground.png  (adaptive foreground, 108dp canvas,
-    artwork confined to the inner 66dp safe zone so MIUI / ColorOS / circle masks
-    never clip the scan pattern)
+    opaque out to the canvas edge: the artwork's square fills the inner 66dp safe
+    zone so MIUI / ColorOS / circle masks never clip the scan pattern, and the
+    surplus is edge-extended so the pale background layer never shows as a ring)
   - mipmap-<density>/ic_launcher.png               (legacy icon, API < 26)
   - mipmap-<density>/ic_launcher_round.png         (legacy round icon, API 25/26)
 
@@ -36,8 +37,8 @@ CANVAS_DP = 108.0
 SAFE_DP = 66.0  # guaranteed-visible circle diameter; keep the scan pattern inside it
 
 
-def cut_out_exterior(img: Image.Image) -> Image.Image:
-    """Return RGBA copy where the near-white area outside the rounded square is transparent."""
+def _exterior_mask(img: Image.Image) -> Image.Image:
+    """Return an L mask (255) of the near-white area connected to the image border."""
     rgb = img.convert("RGB")
     w, h = rgb.size
     px = rgb.load()
@@ -63,13 +64,89 @@ def cut_out_exterior(img: Image.Image) -> Image.Image:
             continue
         epx[x, y] = 255
         stack.extend(((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)))
+    return exterior
 
+
+def cut_out_exterior(img: Image.Image) -> Image.Image:
+    """Return RGBA copy where the near-white area outside the rounded square is transparent."""
+    rgb = img.convert("RGB")
+    exterior = _exterior_mask(rgb)
     # Feather the cut edge slightly so downscaling does not leave a white fringe.
     exterior = exterior.filter(ImageFilter.GaussianBlur(0.8))
     alpha = Image.eval(exterior, lambda v: 255 - v)
-
     out = rgb.convert("RGBA")
     out.putalpha(alpha)
+    return out
+
+
+def build_full_bleed_art(img: Image.Image) -> Image.Image:
+    """Fill the area outside the rounded square by continuing its edge colours.
+
+    The adaptive foreground must be opaque out to the 108dp canvas edge: a
+    transparent margin (or the artwork's own rounded corners) exposes the pale
+    background layer as a white ring inside launchers such as ColorOS 15.
+    The artwork is scaled so that the original square still spans the 66dp safe
+    zone, and the surplus border is edge-extended.
+    """
+    rgb = img.convert("RGB")
+    exterior = _exterior_mask(rgb)
+    w, h = rgb.size
+    src = rgb.load()
+    epx = exterior.load()
+
+    # 1) Replace the rounded-corner exterior with the nearest in-row interior colour,
+    #    so no white rim survives resampling.
+    filled = Image.new("RGB", (w, h))
+    fpx = filled.load()
+    for y in range(h):
+        row = [x for x in range(w) if not epx[x, y]]
+        if not row:
+            continue
+        first, last = row[0], row[-1]
+        left = src[first, y]
+        right = src[last, y]
+        for x in range(w):
+            if x < first:
+                fpx[x, y] = left
+            elif x > last:
+                fpx[x, y] = right
+            else:
+                fpx[x, y] = src[x, y]
+    # Rows entirely outside the artwork (the top/bottom few pixels) copy their neighbour.
+    last_row = None
+    for y in range(h):
+        if any(not epx[x, y] for x in range(w)):
+            last_row = y
+        elif last_row is not None:
+            for x in range(w):
+                fpx[x, y] = fpx[x, last_row]
+    last_row = None
+    for y in range(h - 1, -1, -1):
+        if any(not epx[x, y] for x in range(w)):
+            last_row = y
+        elif last_row is not None:
+            for x in range(w):
+                fpx[x, y] = fpx[x, last_row]
+
+    # 2) Expand the square to the full 108dp canvas by replicating its edge columns
+    #    and rows; the central 1024px still maps onto the 66dp safe zone.
+    full = round(w * CANVAS_DP / SAFE_DP)
+    pad = (full - w) // 2
+    out = Image.new("RGB", (full, full))
+    out.paste(filled, (pad, pad))
+    opx = out.load()
+    for y in range(pad, pad + h):
+        left = fpx[0, y - pad]
+        right = fpx[w - 1, y - pad]
+        for x in range(pad):
+            opx[x, y] = left
+            opx[full - 1 - x, y] = right
+    for x in range(full):
+        top = opx[x, pad]
+        bottom = opx[x, pad + h - 1]
+        for y in range(pad):
+            opx[x, y] = top
+            opx[x, full - 1 - y] = bottom
     return out
 
 
@@ -91,14 +168,12 @@ def main() -> None:
     art = cut_out_exterior(Image.open(src))
     art_round = round_crop(art)
 
-    # Adaptive foreground: 108dp canvas, artwork scaled into the 66dp safe zone.
+    # Adaptive foreground: the artwork's square fills the 66dp safe zone and the
+    # surplus is edge-extended, so the layer is opaque across the whole 108dp canvas.
+    full_bleed = build_full_bleed_art(Image.open(src))
     for name, scale in DENSITIES.items():
         canvas_px = round(CANVAS_DP * scale)
-        art_px = round(SAFE_DP * scale)
-        layer = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
-        resized = art.resize((art_px, art_px), Image.LANCZOS)
-        offset = (canvas_px - art_px) // 2
-        layer.alpha_composite(resized, (offset, offset))
+        layer = full_bleed.resize((canvas_px, canvas_px), Image.LANCZOS).convert("RGBA")
         out = RES / f"drawable-{name}" / "ic_launcher_foreground.png"
         out.parent.mkdir(parents=True, exist_ok=True)
         layer.save(out, optimize=True)
