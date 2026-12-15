@@ -52,3 +52,6 @@ Thumbs.db
 *.log
 /artifacts/
 scripts/opencv-ios-build/
+
+# Local source artwork used by scripts/generate_android_icons.py; kept out of the repo
+/logo.png

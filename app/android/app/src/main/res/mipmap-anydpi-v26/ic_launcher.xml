@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive icon (API 26+). The foreground PNG already places the artwork inside
+     the 66dp safe zone of its 108dp canvas, so no extra inset is applied here.
+     That keeps the scan pattern clear of the squircle masks used by MIUI, ColorOS
+     and other launchers as well as the stricter circle mask. -->
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-  <background android:drawable="@drawable/ic_launcher_background"/>
-  <foreground>
-      <inset
-          android:drawable="@drawable/ic_launcher_foreground"
-          android:inset="16%" />
-  </foreground>
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
 </adaptive-icon>
