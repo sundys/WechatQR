@@ -73,7 +73,7 @@ jobs:
   ios:
     name: iOS IPA (TrollStore)
     needs: version
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 300
 
     steps:
